@@ -1,13 +1,18 @@
 """
-Main file for JuliaEuler project.
+Main file for JuliaEuler project
 """
 
-const N = 25 # Grid size (number of cells in each dimension)
+const N = 75 # Grid size number of cells in each dimension
 const L = 10.0f0 # Length of the domain
 const T = Float64
 const dx,dy,dz = T(L/N), T(L/N), T(L/N) # Grid spacing
-const dt = T(0.002) # Time steps
-const eta = T(0.001) # Numerical viscosity coefficient
+const dt_init = T(0.001) # Initial time step used as upper bound
+const eta = T(0.01) # Numerical viscosity coefficient
+const cfl = T(0.45)
+const diff_cfl = T(0.25)
+const dt_min = T(1e-6)
+const dt_max = T(0.01)
+const max_dt_growth = T(1.1)
 
 
 # We use an offset grid for the velocity fields
@@ -20,24 +25,30 @@ p .= 0.0
 
 include("sim.jl")
 include("visualise.jl")
-include("initial_states/central_spiral.jl")
+include("visualise3d.jl")  # Interactive 3D volume visualization
+include("initial_states/central_vortex.jl")
 
 
-# Continuous central velocity forcing with smoothly varying direction
-const forcing_amp = T(15.0)     # Forcing amplitude
-const omega_theta = T(1.0)      # Angular frequency for theta rotation
-const omega_phi = T(0.5)        # Angular frequency for phi rotation
-const forcing_radius = T(1)   # Radius of forcing region (in grid cells)
+
+const vortex_amp = T(2.0)
+const vortex_radius = T(0.5)
+const vortex_z_radius = T(1.0)
+
+init_central_vortex!(u, v, w; amp=vortex_amp, radius=vortex_radius, z_radius=vortex_z_radius)
 
 
 function simulate_euler_with_output(fields, infinitesimals, num_steps; 
-                                    output_interval=10, filename="simulation.h5", precision::DataType=Float32,
+                                    output_dt=0.05, filename="simulation.h5", precision::DataType=Float32,
                                     domain=(L=L, N=N))
     u, v, w, p = fields.u, fields.v, fields.w, fields.p
-    dx, dy, dz, dt, eta = infinitesimals.dx, infinitesimals.dy, infinitesimals.dz, infinitesimals.dt, infinitesimals.eta
-    # Validate precision type (HDF5 only supports Float32 and Float64)
+    dx, dy, dz, dt_init, eta, cfl, diff_cfl, dt_min, dt_max, max_dt_growth =
+        infinitesimals.dx, infinitesimals.dy, infinitesimals.dz,
+        infinitesimals.dt_init, infinitesimals.eta,
+        infinitesimals.cfl, infinitesimals.diff_cfl, infinitesimals.dt_min, infinitesimals.dt_max,
+        infinitesimals.max_dt_growth
+    # Validate precision type HDF5 only supports Float32 and Float64
     if !(precision in [Float32, Float64])
-        @warn "HDF5 only supports Float32 and Float64. Using Float32 instead."
+        @warn "HDF5 only supports Float32 and Float64 Using Float32 instead"
         precision = Float32
     end
 
@@ -49,50 +60,60 @@ function simulate_euler_with_output(fields, infinitesimals, num_steps;
         meta["dx"] = dx
         meta["dy"] = dy
         meta["dz"] = dz
-        meta["dt"] = dt
+        meta["dtinit"] = dt_init
+        meta["cfl"] = cfl
+        meta["diffcfl"] = diff_cfl
+        meta["dtmin"] = dt_min
+        meta["dtmax"] = dt_max
+        meta["maxdtgrowth"] = max_dt_growth
         meta["eta"] = eta
-        meta["forcing_amp"] = forcing_amp
-        meta["omega_theta"] = omega_theta
-        meta["omega_phi"] = omega_phi
         meta["precision"] = string(precision)
-        meta["output_interval"] = output_interval
+        meta["outputdt"] = output_dt
 
         # Create datasets for each timestep
+        t = zero(dt_init)
+        dt_prev = dt_init
+        next_output_time = output_dt
         for step in 1:num_steps
-            t = step * dt  # Current simulation time
-            apply_central_forcing!(u, v, w, T(0); amp=T(forcing_amp), radius=T(forcing_radius))
+            dt = compute_dt(u, v, w, dx, dy, dz; cfl=cfl, dt_min=dt_min, dt_max=dt_max,
+                            eta=eta, diff_cfl=diff_cfl, dt_prev=dt_prev, max_growth=max_dt_growth)
+            t += dt  # Current simulation time
             inplace_intermediate!(u, v, w, dt, dx, dy, dz, eta)
             resolve_pressure!(u, v, w, p, dx, dy, dz, dt)
             correct_velocity!(u, v, w, p, dx, dy, dz, dt)
+            dt_prev = dt
 
             if (any(isnan.(u)) || any(isnan.(v)) || any(isnan.(w)) || any(isnan.(p)))
-                @error "NaN detected at step $step, time $t. Stopping simulation."
-                break
+                @error "NaN detected at step $(step), time $(t). Stopping simulation"
             end
             
-            # Write every output_interval steps, convert to specified precision to save space
-            if step % output_interval == 0
-                grp = create_group(file, "step_$step")
+            # Write every fixed physical time interval convert to specified precision to save space
+            if t + 10 * eps(t) >= next_output_time
+                grp = create_group(file, "step$(step)")
                 grp["u"] = precision.(u)
                 grp["v"] = precision.(v)
                 grp["w"] = precision.(w)
                 grp["p"] = precision.(p)
-                grp["time"] = step * dt
-                println("Wrote step $step")
+                grp["time"] = t
+                grp["dt"] = dt
+                println("Wrote step $(step)")
+                next_output_time += output_dt
             end
         end
     end
 end
-
+7  
 fields = (u=u, v=v, w=w, p=p)
-infinitesimals = (dx=dx, dy=dy, dz=dz, dt=dt, eta=eta)
+infinitesimals = (dx=dx, dy=dy, dz=dz, dt_init=dt_init, eta=eta, cfl=cfl, diff_cfl=diff_cfl,
+                  dt_min=dt_min, dt_max=dt_max, max_dt_growth=max_dt_growth)
 
 
-sim_steps = 1000
-output_interval = 10
+sim_steps = 10000
+output_dt = 0.05
 outfile = "simulation.h5"
-vis_type = :slices
+vis_type = :volume
 
 
-simulate_euler_with_output(fields, infinitesimals, sim_steps; output_interval=output_interval, filename=outfile)
-animate_hdf5_pressure(outfile, vis_type=vis_type, fps=20)
+
+# For interactive 3D volume visualization new method
+create_interactive_viewer(outfile)
