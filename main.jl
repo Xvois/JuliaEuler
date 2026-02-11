@@ -24,8 +24,7 @@ p .= 0.0
 
 
 include("sim.jl")
-include("visualise.jl")
-include("visualise3d.jl")  # Interactive 3D volume visualization
+include("visualise2d.jl")
 include("initial_states/central_vortex.jl")
 
 
@@ -113,7 +112,9 @@ output_dt = 0.05
 outfile = "simulation.h5"
 vis_type = :volume
 
+simulate_euler_with_output(fields, infinitesimals, sim_steps; output_dt=output_dt, filename=outfile, precision=Float32, domain=(L=L, N=N))
+
 
 
 # For interactive 3D volume visualization new method
-create_interactive_viewer(outfile)
+#create_interactive_viewer(outfile)

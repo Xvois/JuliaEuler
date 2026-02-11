@@ -163,6 +163,7 @@ function animate_hdf5_pressure(filename::String; output_file="pressureanimationg
         println("Computing global clims (sampling up to 50 steps to speed up)")
         clims = compute_global_clims(filename; sample_steps=50, steps_to_use=steps)
         println("Global clims: $(clims)")
+    end
 
     anim = @animate for step in steps
         p, time = load_hdf5_pressure(filename, step)
