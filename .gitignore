@@ -1,3 +1,13 @@
 *.gif
 *.h5
 *.sh
+*.txt
+*.svg
+*.log
+
+# Profiler and benchmark outputs
+/measurements/
+/measurements_test/
+/bench/
+/bench/
+/dev_tools/

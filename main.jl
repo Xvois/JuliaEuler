@@ -101,7 +101,8 @@ function simulate_euler_with_output(fields, infinitesimals, num_steps;
         end
     end
 end
-7  
+
+# Pack fields/infinitesimals so they can be used by downstream scripts
 fields = (u=u, v=v, w=w, p=p)
 infinitesimals = (dx=dx, dy=dy, dz=dz, dt_init=dt_init, eta=eta, cfl=cfl, diff_cfl=diff_cfl,
                   dt_min=dt_min, dt_max=dt_max, max_dt_growth=max_dt_growth)
@@ -112,8 +113,19 @@ output_dt = 0.05
 outfile = "simulation.h5"
 vis_type = :volume
 
-simulate_euler_with_output(fields, infinitesimals, sim_steps; output_dt=output_dt, filename=outfile, precision=Float32, domain=(L=L, N=N))
+# If the environment variable JULIA_MEASURE is set, instrument heavy functions for profiling.
+# This will replace selected functions with wrappers that write profiles to disk on each call.
+if get(ENV, "JULIA_MEASURE", "0") == "1"
+    include("dev_tools/measurements.jl")
+    using .Measurements
+    Measurements.instrument_all()
+end
 
+# Run simulation only when this file is executed as the main program; this prevents automatic
+# execution when `main.jl` is included from other scripts (e.g., benchmarking or tests).
+if abspath(PROGRAM_FILE) == abspath(@__FILE__)
+    simulate_euler_with_output(fields, infinitesimals, sim_steps; output_dt=output_dt, filename=outfile, precision=Float32, domain=(L=L, N=N))
+end
 
 
 # For interactive 3D volume visualization new method
