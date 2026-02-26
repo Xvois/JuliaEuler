@@ -10,4 +10,4 @@
 /measurements_test/
 /bench/
 /bench/
-/dev_tools/
+/dev_tools/*.log
