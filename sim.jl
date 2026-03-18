@@ -1,6 +1,9 @@
 using HDF5
 using Statistics: mean
 
+const BOUNDARY_SPONGE_LAYERS = 4
+const BOUNDARY_SPONGE_STRENGTH = 0.05
+
 """
 File to calculate simulation data for incompressible Euler equations
 """
@@ -29,28 +32,67 @@ function compute_dt(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArr
 end
 
 function enforce_boundary!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3}) where {T<:AbstractFloat}
-    # Enforce boundary conditions (e.g., no-slip walls)
+    # Free-slip walls on a staggered grid:
+    # - normal component is zero on each domain face
+    # - tangential components use zero-normal-gradient (copy nearest interior value)
     z = zero(T)
+
+    # x-normal faces
     u[1,:,:] .= z
     u[end,:,:] .= z
-    u[:,1,:] .= z
-    u[:,end,:] .= z
-    u[:,:,1] .= z
-    u[:,:,end] .= z
+    u[:,1,:] .= u[:,2,:]
+    u[:,end,:] .= u[:,end-1,:]
+    u[:,:,1] .= u[:,:,2]
+    u[:,:,end] .= u[:,:,end-1]
 
-    v[1,:,:] .= z
-    v[end,:,:] .= z
+    # y-normal faces
+    v[1,:,:] .= v[2,:,:]
+    v[end,:,:] .= v[end-1,:,:]
     v[:,1,:] .= z
     v[:,end,:] .= z
-    v[:,:,1] .= z
-    v[:,:,end] .= z
+    v[:,:,1] .= v[:,:,2]
+    v[:,:,end] .= v[:,:,end-1]
 
-    w[1,:,:] .= z
-    w[end,:,:] .= z
-    w[:,1,:] .= z
-    w[:,end,:] .= z
+    # z-normal faces
+    w[1,:,:] .= w[2,:,:]
+    w[end,:,:] .= w[end-1,:,:]
+    w[:,1,:] .= w[:,2,:]
+    w[:,end,:] .= w[:,end-1,:]
     w[:,:,1] .= z
     w[:,:,end] .= z
+end
+
+function apply_boundary_sponge!(a::AbstractArray{T,3}; layers::Int=BOUNDARY_SPONGE_LAYERS,
+                                strength::T=T(BOUNDARY_SPONGE_STRENGTH)) where {T<:AbstractFloat}
+    if layers <= 0 || strength <= zero(T)
+        return
+    end
+
+    sx, sy, sz = size(a)
+    layersT = T(layers)
+    @inbounds for k in 1:sz
+        dk = min(k - 1, sz - k)
+        for j in 1:sy
+            dj = min(j - 1, sy - j)
+            for i in 1:sx
+                di = min(i - 1, sx - i)
+                d = min(di, min(dj, dk))
+                if d < layers
+                    # Linear ramp: strongest damping at the wall, zero at the interior edge of sponge
+                    ramp = (layersT - T(d)) / layersT
+                    a[i, j, k] *= max(zero(T), one(T) - strength * ramp)
+                end
+            end
+        end
+    end
+end
+
+function damp_boundaries!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3};
+                          layers::Int=BOUNDARY_SPONGE_LAYERS,
+                          strength::T=T(BOUNDARY_SPONGE_STRENGTH)) where {T<:AbstractFloat}
+    apply_boundary_sponge!(u; layers=layers, strength=strength)
+    apply_boundary_sponge!(v; layers=layers, strength=strength)
+    apply_boundary_sponge!(w; layers=layers, strength=strength)
 end
 
 function inplace_intermediate!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3}, dt::T, dx::T, dy::T, dz::T, eta::T=T(0)) where {T<:AbstractFloat}
@@ -220,8 +262,8 @@ function resolve_pressure!(u::Array{Float64,3}, v::Array{Float64,3}, w::Array{Fl
             # Check if residuals are monotonically increasing
             is_monotonic_increase = length(residuals) > 9 && all(residuals[i] <= residuals[i+1] for i in 1:length(residuals)-1)
             if is_monotonic_increase
-                @warn "Jacobi iteration is diverging Max residual at final iteration maxresidual"
-                @info "Consider changing initial system parameters Increasing eta  N lowering dt can help convergence"
+                @warn "Jacobi iteration is diverging, max residual is increasing monotonically."
+                @info "Consider changing initial system parameters Increasing eta, N lowering dt can help convergence"
                 residuals = Float32[]
             else
                 push!(residuals, max_residual)
@@ -259,6 +301,9 @@ function correct_velocity!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abst
     end
 
     # Enforce boundary conditions after velocity correction
+    enforce_boundary!(u, v, w)
+    # Damp boundary-adjacent ringing that can otherwise amplify into edge bursts.
+    damp_boundaries!(u, v, w)
     enforce_boundary!(u, v, w)
 end
 

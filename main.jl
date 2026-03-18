@@ -26,14 +26,24 @@ p .= 0.0
 include("sim.jl")
 include("visualise2d.jl")
 include("initial_states/central_vortex.jl")
+include("initial_states/abc_flow.jl")
 
 
+# Default initial condition is central vortex; can be overridden with --init
+init_name = "central"
 
-const vortex_amp = T(2.0)
-const vortex_radius = T(0.5)
-const vortex_z_radius = T(1.0)
+function apply_initial_condition!(name::String, u, v, w)
+    if name == "central"
+        init_central_vortex!(u, v, w; amp=T(2.0), radius=T(0.5), z_radius=T(1.0))
+    elseif name == "abc"
+        init_abc_flow!(u, v, w, A=T(0.33), B=T(0.66), C=T(1.0))
+    else
+        error("Unknown initial condition: $(name). Supported: central, abc")
+    end
+end
 
-init_central_vortex!(u, v, w; amp=vortex_amp, radius=vortex_radius, z_radius=vortex_z_radius)
+apply_initial_condition!(init_name, u, v, w)
+damp_boundaries!(u, v, w) # Remove high-frequency noise at boundaries that can cause early instability        
 
 
 function simulate_euler_with_output(fields, infinitesimals, num_steps; 
@@ -84,6 +94,7 @@ function simulate_euler_with_output(fields, infinitesimals, num_steps;
 
             if (any(isnan.(u)) || any(isnan.(v)) || any(isnan.(w)) || any(isnan.(p)))
                 @error "NaN detected at step $(step), time $(t). Stopping simulation"
+                break
             end
             
             # Write every fixed physical time interval convert to specified precision to save space
@@ -108,10 +119,9 @@ infinitesimals = (dx=dx, dy=dy, dz=dz, dt_init=dt_init, eta=eta, cfl=cfl, diff_c
                   dt_min=dt_min, dt_max=dt_max, max_dt_growth=max_dt_growth)
 
 
-sim_steps = 10000
+sim_steps = 1000
 output_dt = 0.05
 outfile = "simulation.h5"
-vis_type = :volume
 
 # If the environment variable JULIA_MEASURE is set, instrument heavy functions for profiling.
 # This will replace selected functions with wrappers that write profiles to disk on each call.
@@ -121,12 +131,107 @@ if get(ENV, "JULIA_MEASURE", "0") == "1"
     Measurements.instrument_all()
 end
 
-# Run simulation only when this file is executed as the main program; this prevents automatic
-# execution when `main.jl` is included from other scripts (e.g., benchmarking or tests).
-if abspath(PROGRAM_FILE) == abspath(@__FILE__)
-    simulate_euler_with_output(fields, infinitesimals, sim_steps; output_dt=output_dt, filename=outfile, precision=Float32, domain=(L=L, N=N))
+function print_usage(io=stderr)
+    println(io, "Usage:")
+    println(io, "  julia main.jl --sim           # run simulation (writes $(outfile))")
+    println(io, "  julia main.jl --vis2d         # create an animation from all saved timesteps in $(outfile)")
+    println(io, "  julia main.jl --vis3d         # show 3D visualization of $(outfile)")
+    println(io)
+    println(io, "Options:")
+    println(io, "  --help, -h       Show this message")
+    println(io, "  --file <path>    Use an alternate HDF5 file (default: $(outfile))")
+    println(io, "  --step <n>       For --vis2d, start animation at the nth saved timestep (default 1)")
+    println(io, "  --init <name>    Choose initial condition: central (default) or abc")
+    println(io, "  --field <name>   For --vis2d, choose scalar field: pressure (default) or velocity")
 end
 
+function parse_args(args)
+    mode = nothing
+    file = outfile
+    step = 1
+    init_name = "central"
+    field_name = "pressure"
+    i = 1
+    while i <= length(args)
+        arg = args[i]
+        if arg in ("--sim", "--vis2d", "--vis3d")
+            if mode !== nothing
+                error("Only one of --sim, --vis2d, --vis3d may be specified")
+            end
+            mode = arg == "--sim" ? :sim : arg == "--vis2d" ? :vis2d : :vis3d
+        elseif arg in ("--help", "-h")
+            print_usage(stdout)
+            exit(0)
+        elseif arg == "--file"
+            i += 1
+            if i > length(args)
+                error("--file requires a path argument")
+            end
+            file = args[i]
+        elseif startswith(arg, "--file=")
+            file = split(arg, "=", limit=2)[2]
+        elseif arg == "--step"
+            i += 1
+            if i > length(args)
+                error("--step requires an integer argument")
+            end
+            step = parse(Int, args[i])
+        elseif startswith(arg, "--step=")
+            step = parse(Int, split(arg, "=", limit=2)[2])
+        elseif arg == "--init"
+            i += 1
+            if i > length(args)
+                error("--init requires a name argument")
+            end
+            init_name = args[i]
+        elseif startswith(arg, "--init=")
+            init_name = split(arg, "=", limit=2)[2]
+        elseif arg == "--field"
+            i += 1
+            if i > length(args)
+                error("--field requires a name argument")
+            end
+            field_name = args[i]
+        elseif startswith(arg, "--field=")
+            field_name = split(arg, "=", limit=2)[2]
+        else
+            error("Unrecognized argument: $arg")
+        end
+        i += 1
+    end
 
-# For interactive 3D volume visualization new method
-#create_interactive_viewer(outfile)
+    if mode === nothing
+        print_usage(stderr)
+        exit(1)
+    end
+
+    return mode, file, step, init_name, field_name
+end
+
+# Run simulation or visualization only when this file is executed as the main program; this prevents automatic
+# execution when `main.jl` is included from other scripts (e.g., benchmarking or tests).
+if abspath(PROGRAM_FILE) == abspath(@__FILE__)
+    mode, h5file, step, init_name, field_name = parse_args(ARGS)
+    field = Symbol(lowercase(field_name))
+
+    # Ensure the requested initial condition is actually used for simulation runs.
+    apply_initial_condition!(lowercase(init_name), u, v, w)
+
+    if mode == :sim
+        simulate_euler_with_output(fields, infinitesimals, sim_steps;
+                                   output_dt=output_dt, filename=h5file, precision=Float32, domain=(L=L, N=N))
+    elseif mode == :vis2d
+        steps = list_hdf5_steps(h5file)
+        if isempty(steps)
+            error("No timesteps found in $(h5file)")
+        end
+        # Treat --step as a 1-based index into available saved timesteps
+        start_index = clamp(step, 1, length(steps))
+        println("Animating 2D $(field) from $(h5file) starting at step index $(start_index)/$(length(steps))")
+        animate_hdf5_pressure(h5file; start_index=start_index, field=field)
+    elseif mode == :vis3d
+        println("Visualising 3D from $(h5file)")
+        include("visualise3d.jl")
+        create_interactive_viewer(h5file)
+    end
+end

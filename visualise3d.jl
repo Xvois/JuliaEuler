@@ -15,7 +15,7 @@ import GLMakie: contour3d!
 
 include("interpolation.jl")
 include("derived_fields.jl")
-include("visualise.jl")  # Reuse existing HDF5 loading utilities
+include("visualise2d.jl")  # Reuse existing HDF5 loading utilities
 
 function load_and_process_timestep(filename::String, step::Int, meta::NamedTuple)
     h5open(filename, "r") do file
