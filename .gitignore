@@ -1,4 +1,5 @@
 *.gif
+!example.gif
 *.h5
 *.sh
 *.txt
