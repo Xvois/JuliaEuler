@@ -251,6 +251,7 @@ function resolve_pressure!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abst
     jacobi! = jacobi_kernel!(backend)
     neumann! = neumann_copy_kernel!(backend)
 
+    convergence_target = epsilon
     for iter in 1:max_iters
         jacobi!(ws.p_new, ws.res, p, ws.rhs, N; ndrange=size(p))
         max_residual = maximum(ws.res)
@@ -263,8 +264,12 @@ function resolve_pressure!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abst
         p .-= sum(p) / length(p)
 
         global residuals
+        if iter == 1
+            # a few sweeps of a warm start is enough for the projection; do not chase roundoff
+            convergence_target = max(epsilon, 1e-3 * max_residual)
+        end
         # Check for convergence
-        if max_residual < epsilon
+        if max_residual < convergence_target
             residuals = Float32[]
             break
         end
