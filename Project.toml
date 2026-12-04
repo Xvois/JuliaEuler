@@ -3,11 +3,15 @@ uuid = "d3b08f8a-0000-0000-0000-000000000000"
 description = "Incompressible Euler testbed"
 
 [deps]
-HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
-TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 FlameGraphs = "08572546-2f56-4bcf-ba4e-bab62c3a3f89"
+HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
 
 [compat]
+CUDA = "6.5.1"
+KernelAbstractions = "0.10.9"
 julia = ">= 1.7"

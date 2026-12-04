@@ -1,12 +1,32 @@
 using HDF5
 using Statistics: mean
+using KernelAbstractions
 
 const BOUNDARY_SPONGE_LAYERS = 4
 const BOUNDARY_SPONGE_STRENGTH = 0.05
 
 """
 File to calculate simulation data for incompressible Euler equations
+
+Every update is a KernelAbstractions kernel, so the same code runs on CPU threads when the fields
+are Arrays and on the GPU when they are CuArrays. Scratch arrays live in a workspace that is made
+once per field size and backend.
 """
+
+const WORKSPACE = Ref{Any}(nothing)
+
+# Scratch arrays shared by the steps: new velocities, the pressure iterate, the right-hand side
+# and the per-cell residual. Made with similar(u), so they live where the fields live.
+function workspace(u::AbstractArray{T,3}) where {T}
+    N = size(u, 2)
+    ws = WORKSPACE[]
+    if ws === nothing || size(ws.p_new) != (N, N, N) || typeof(ws.un) != typeof(u)
+        ws = (un = similar(u, N+1, N, N), vn = similar(u, N, N+1, N), wn = similar(u, N, N, N+1),
+              p_new = similar(u, N, N, N), rhs = similar(u, N, N, N), res = similar(u, N, N, N))
+        WORKSPACE[] = ws
+    end
+    return ws
+end
 
 """
 Compute a stable timestep based on CFL advection and optional diffusion limits
@@ -40,26 +60,38 @@ function enforce_boundary!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abst
     # x-normal faces
     u[1,:,:] .= z
     u[end,:,:] .= z
-    u[:,1,:] .= u[:,2,:]
-    u[:,end,:] .= u[:,end-1,:]
-    u[:,:,1] .= u[:,:,2]
-    u[:,:,end] .= u[:,:,end-1]
+    u[:,1,:] .= @view u[:,2,:]
+    u[:,end,:] .= @view u[:,end-1,:]
+    u[:,:,1] .= @view u[:,:,2]
+    u[:,:,end] .= @view u[:,:,end-1]
 
     # y-normal faces
-    v[1,:,:] .= v[2,:,:]
-    v[end,:,:] .= v[end-1,:,:]
+    v[1,:,:] .= @view v[2,:,:]
+    v[end,:,:] .= @view v[end-1,:,:]
     v[:,1,:] .= z
     v[:,end,:] .= z
-    v[:,:,1] .= v[:,:,2]
-    v[:,:,end] .= v[:,:,end-1]
+    v[:,:,1] .= @view v[:,:,2]
+    v[:,:,end] .= @view v[:,:,end-1]
 
     # z-normal faces
-    w[1,:,:] .= w[2,:,:]
-    w[end,:,:] .= w[end-1,:,:]
-    w[:,1,:] .= w[:,2,:]
-    w[:,end,:] .= w[:,end-1,:]
+    w[1,:,:] .= @view w[2,:,:]
+    w[end,:,:] .= @view w[end-1,:,:]
+    w[:,1,:] .= @view w[:,2,:]
+    w[:,end,:] .= @view w[:,end-1,:]
     w[:,:,1] .= z
     w[:,:,end] .= z
+end
+
+@kernel function sponge_kernel!(a, layers::Int, strength)
+    i, j, k = @index(Global, NTuple)
+    T = eltype(a)
+    sx, sy, sz = size(a)
+    d = min(min(i - 1, sx - i), min(min(j - 1, sy - j), min(k - 1, sz - k)))
+    if d < layers
+        # Linear ramp: strongest damping at the wall, zero at the interior edge of sponge
+        ramp = (T(layers) - T(d)) / T(layers)
+        @inbounds a[i, j, k] *= max(zero(T), one(T) - strength * ramp)
+    end
 end
 
 function apply_boundary_sponge!(a::AbstractArray{T,3}; layers::Int=BOUNDARY_SPONGE_LAYERS,
@@ -67,24 +99,7 @@ function apply_boundary_sponge!(a::AbstractArray{T,3}; layers::Int=BOUNDARY_SPON
     if layers <= 0 || strength <= zero(T)
         return
     end
-
-    sx, sy, sz = size(a)
-    layersT = T(layers)
-    @inbounds for k in 1:sz
-        dk = min(k - 1, sz - k)
-        for j in 1:sy
-            dj = min(j - 1, sy - j)
-            for i in 1:sx
-                di = min(i - 1, sx - i)
-                d = min(di, min(dj, dk))
-                if d < layers
-                    # Linear ramp: strongest damping at the wall, zero at the interior edge of sponge
-                    ramp = (layersT - T(d)) / layersT
-                    a[i, j, k] *= max(zero(T), one(T) - strength * ramp)
-                end
-            end
-        end
-    end
+    sponge_kernel!(get_backend(a))(a, layers, strength; ndrange=size(a))
 end
 
 function damp_boundaries!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3};
@@ -95,6 +110,75 @@ function damp_boundaries!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abstr
     apply_boundary_sponge!(w; layers=layers, strength=strength)
 end
 
+# Advection and viscous diffusion for one component, read from the old fields and written to a
+# new array, so every face sees the same time level. Faces outside the updated range are copied.
+@kernel function advect_u_kernel!(un, @Const(u), @Const(v), @Const(w), dt, inv_2dx, inv_2dy, inv_2dz,
+                                  inv_dx2, inv_dy2, inv_dz2, eta, N::Int)
+    x, y, z = @index(Global, NTuple)
+    T = eltype(un)
+    @inbounds if 2 <= x <= N && 2 <= y <= N-1 && 2 <= z <= N-1
+        # Interpolate v and w to the u-face
+        v_at_u = T(0.25) * (v[x-1,y,z] + v[x-1,y+1,z] + v[x,y,z] + v[x,y+1,z])
+        w_at_u = T(0.25) * (w[x-1,y,z] + w[x-1,y,z+1] + w[x,y,z] + w[x,y,z+1])
+        laplacian_u = (u[x+1,y,z] - 2*u[x,y,z] + u[x-1,y,z]) * inv_dx2 +
+                      (u[x,y+1,z] - 2*u[x,y,z] + u[x,y-1,z]) * inv_dy2 +
+                      (u[x,y,z+1] - 2*u[x,y,z] + u[x,y,z-1]) * inv_dz2
+        un[x,y,z] = u[x,y,z] - dt * (
+            u[x,y,z] * (u[x+1,y,z] - u[x-1,y,z]) * inv_2dx +
+            v_at_u * (u[x,y+1,z] - u[x,y-1,z]) * inv_2dy +
+            w_at_u * (u[x,y,z+1] - u[x,y,z-1]) * inv_2dz -
+            eta * laplacian_u)
+    else
+        un[x,y,z] = u[x,y,z]
+    end
+end
+
+@kernel function advect_v_kernel!(vn, @Const(u), @Const(v), @Const(w), dt, inv_2dx, inv_2dy, inv_2dz,
+                                  inv_dx2, inv_dy2, inv_dz2, eta, N::Int)
+    x, y, z = @index(Global, NTuple)
+    T = eltype(vn)
+    @inbounds if 2 <= x <= N-1 && 2 <= y <= N && 2 <= z <= N-1
+        u_at_v = T(0.25) * (u[x,y-1,z] + u[x+1,y-1,z] + u[x,y,z] + u[x+1,y,z])
+        w_at_v = T(0.25) * (w[x,y-1,z] + w[x,y-1,z+1] + w[x,y,z] + w[x,y,z+1])
+        laplacian_v = (v[x+1,y,z] - 2*v[x,y,z] + v[x-1,y,z]) * inv_dx2 +
+                      (v[x,y+1,z] - 2*v[x,y,z] + v[x,y-1,z]) * inv_dy2 +
+                      (v[x,y,z+1] - 2*v[x,y,z] + v[x,y,z-1]) * inv_dz2
+        vn[x,y,z] = v[x,y,z] - dt * (
+            u_at_v * (v[x+1,y,z] - v[x-1,y,z]) * inv_2dx +
+            v[x,y,z] * (v[x,y+1,z] - v[x,y-1,z]) * inv_2dy +
+            w_at_v * (v[x,y,z+1] - v[x,y,z-1]) * inv_2dz -
+            eta * laplacian_v)
+    else
+        vn[x,y,z] = v[x,y,z]
+    end
+end
+
+@kernel function advect_w_kernel!(wn, @Const(u), @Const(v), @Const(w), dt, inv_2dx, inv_2dy, inv_2dz,
+                                  inv_dx2, inv_dy2, inv_dz2, eta, N::Int)
+    x, y, z = @index(Global, NTuple)
+    T = eltype(wn)
+    @inbounds if 2 <= x <= N-1 && 2 <= y <= N-1 && 2 <= z <= N
+        u_at_w = T(0.25) * (u[x,y,z-1] + u[x+1,y,z-1] + u[x,y,z] + u[x+1,y,z])
+        v_at_w = T(0.25) * (v[x,y,z-1] + v[x,y+1,z-1] + v[x,y,z] + v[x,y+1,z])
+        laplacian_w = (w[x+1,y,z] - 2*w[x,y,z] + w[x-1,y,z]) * inv_dx2 +
+                      (w[x,y+1,z] - 2*w[x,y,z] + w[x,y-1,z]) * inv_dy2 +
+                      (w[x,y,z+1] - 2*w[x,y,z] + w[x,y,z-1]) * inv_dz2
+        wn[x,y,z] = w[x,y,z] - dt * (
+            u_at_w * (w[x+1,y,z] - w[x-1,y,z]) * inv_2dx +
+            v_at_w * (w[x,y+1,z] - w[x,y-1,z]) * inv_2dy +
+            w[x,y,z] * (w[x,y,z+1] - w[x,y,z-1]) * inv_2dz -
+            eta * laplacian_w)
+    else
+        wn[x,y,z] = w[x,y,z]
+    end
+end
+
+"""
+Advance the velocity by advection and diffusion only (the intermediate u*), in place.
+
+Each component is computed from the velocities at the start of the step and written to a
+scratch array, then copied back.
+"""
 function inplace_intermediate!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3}, dt::T, dx::T, dy::T, dz::T, eta::T=T(0)) where {T<:AbstractFloat}
     max_vel = max(maximum(abs, u), maximum(abs, v), maximum(abs, w))
     cfl = dt * max_vel / min(dx, dy, dz)
@@ -103,153 +187,80 @@ function inplace_intermediate!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::
     end
 
     N = size(u, 1) - 1 # Number of cells in x-direction; u has N+1 points
-    
-    # Precompute constant coefficients avoid repeated divisions
-    inv_2dx = T(0.5) / dx
-    inv_2dy = T(0.5) / dy
-    inv_2dz = T(0.5) / dz
-    inv_dx2 = T(1) / (dx * dx)
-    inv_dy2 = T(1) / (dy * dy)
-    inv_dz2 = T(1) / (dz * dz)
-    
-    # Update u velocity size N1 N N at ufaces
-    @inbounds for z in 2:N-1
-        for y in 2:N-1
-            @simd ivdep for x in 2:N
-                # Interpolate v and w to uface location
-                v_at_u = 0.25 * (v[x-1,y,z] + v[x-1,y+1,z] + v[x,y,z] + v[x,y+1,z])
-                w_at_u = 0.25 * (w[x-1,y,z] + w[x-1,y,z+1] + w[x,y,z] + w[x,y,z+1])
-                
-                # Viscous diffusion term eta  laplacianu
-                laplacian_u = (u[x+1,y,z] - 2*u[x,y,z] + u[x-1,y,z]) * inv_dx2 +
-                              (u[x,y+1,z] - 2*u[x,y,z] + u[x,y-1,z]) * inv_dy2 +
-                              (u[x,y,z+1] - 2*u[x,y,z] + u[x,y,z-1]) * inv_dz2
-                
-                u[x,y,z] -= dt * (
-                    u[x,y,z] * (u[x+1,y,z] - u[x-1,y,z]) * inv_2dx +
-                    v_at_u * (u[x,y+1,z] - u[x,y-1,z]) * inv_2dy +
-                    w_at_u * (u[x,y,z+1] - u[x,y,z-1]) * inv_2dz -
-                    eta * laplacian_u
-                )
-            end
-        end
-    end
-    
-    # Update v velocity size N N1 N at vfaces
-    @inbounds for z in 2:N-1
-        for y in 2:N
-            @simd ivdep for x in 2:N-1
-                # Interpolate u and w to vface location
-                u_at_v = 0.25 * (u[x,y-1,z] + u[x+1,y-1,z] + u[x,y,z] + u[x+1,y,z])
-                w_at_v = 0.25 * (w[x,y-1,z] + w[x,y-1,z+1] + w[x,y,z] + w[x,y,z+1])
-                
-                # Viscous diffusion term eta  laplacianv
-                laplacian_v = (v[x+1,y,z] - 2*v[x,y,z] + v[x-1,y,z]) * inv_dx2 +
-                              (v[x,y+1,z] - 2*v[x,y,z] + v[x,y-1,z]) * inv_dy2 +
-                              (v[x,y,z+1] - 2*v[x,y,z] + v[x,y,z-1]) * inv_dz2
-                
-                v[x,y,z] -= dt * (
-                    u_at_v * (v[x+1,y,z] - v[x-1,y,z]) * inv_2dx +
-                    v[x,y,z] * (v[x,y+1,z] - v[x,y-1,z]) * inv_2dy +
-                    w_at_v * (v[x,y,z+1] - v[x,y,z-1]) * inv_2dz -
-                    eta * laplacian_v
-                )
-            end
-        end
-    end
-    
-    # Update w velocity size N N N1 at wfaces
-    @inbounds for z in 2:N
-        for y in 2:N-1
-            @simd ivdep for x in 2:N-1
-                # Interpolate u and v to wface location
-                u_at_w = 0.25 * (u[x,y,z-1] + u[x+1,y,z-1] + u[x,y,z] + u[x+1,y,z])
-                v_at_w = 0.25 * (v[x,y,z-1] + v[x,y+1,z-1] + v[x,y,z] + v[x,y+1,z])
-                
-                # Viscous diffusion term eta  laplacianw
-                laplacian_w = (w[x+1,y,z] - 2*w[x,y,z] + w[x-1,y,z]) * inv_dx2 +
-                              (w[x,y+1,z] - 2*w[x,y,z] + w[x,y-1,z]) * inv_dy2 +
-                              (w[x,y,z+1] - 2*w[x,y,z] + w[x,y,z-1]) * inv_dz2
-                
-                w[x,y,z] -= dt * (
-                    u_at_w * (w[x+1,y,z] - w[x-1,y,z]) * inv_2dx +
-                    v_at_w * (w[x,y+1,z] - w[x,y-1,z]) * inv_2dy +
-                    w[x,y,z] * (w[x,y,z+1] - w[x,y,z-1]) * inv_2dz -
-                    eta * laplacian_w
-                )
-            end
-        end
-    end
+    ws = workspace(u)
+    backend = get_backend(u)
+    args = (dt, T(0.5) / dx, T(0.5) / dy, T(0.5) / dz, T(1) / (dx * dx), T(1) / (dy * dy), T(1) / (dz * dz), eta, N)
+    advect_u_kernel!(backend)(ws.un, u, v, w, args...; ndrange=size(u))
+    advect_v_kernel!(backend)(ws.vn, u, v, w, args...; ndrange=size(v))
+    advect_w_kernel!(backend)(ws.wn, u, v, w, args...; ndrange=size(w))
+    copyto!(u, ws.un)
+    copyto!(v, ws.vn)
+    copyto!(w, ws.wn)
 
     # Enforce boundary conditions after intermediate step
     enforce_boundary!(u, v, w)
 end
 
+@kernel function divergence_rhs_kernel!(rhs, @Const(u), @Const(v), @Const(w), dx, dy, dz, dt, h2, N::Int)
+    x, y, z = @index(Global, NTuple)
+    @inbounds if 2 <= x <= N-1 && 2 <= y <= N-1 && 2 <= z <= N-1
+        # Divergence of u* at the cell centre, scaled for the Jacobi update
+        div_ustar = (
+            (u[x+1,y,z] - u[x,y,z]) / dx +
+            (v[x,y+1,z] - v[x,y,z]) / dy +
+            (w[x,y,z+1] - w[x,y,z]) / dz
+        ) / dt
+        rhs[x,y,z] = div_ustar * h2
+    else
+        rhs[x,y,z] = zero(eltype(rhs))
+    end
+end
+
+@kernel function jacobi_kernel!(p_new, res, @Const(p), @Const(rhs), N::Int)
+    x, y, z = @index(Global, NTuple)
+    T = eltype(p_new)
+    @inbounds if 2 <= x <= N-1 && 2 <= y <= N-1 && 2 <= z <= N-1
+        pn = (p[x+1,y,z] + p[x-1,y,z] +
+              p[x,y+1,z] + p[x,y-1,z] +
+              p[x,y,z+1] + p[x,y,z-1] -
+              rhs[x,y,z]) / T(6)
+        p_new[x,y,z] = pn
+        res[x,y,z] = abs(pn - p[x,y,z])
+    else
+        # boundary cells are not part of the solve; Neumann copies set them below
+        p_new[x,y,z] = zero(T)
+        res[x,y,z] = zero(T)
+    end
+end
+
+@kernel function neumann_copy_kernel!(p, @Const(p_new), N::Int)
+    x, y, z = @index(Global, NTuple)
+    @inbounds p[x,y,z] = p_new[clamp(x, 2, N-1), clamp(y, 2, N-1), clamp(z, 2, N-1)]
+end
+
 residuals = Float32[]  # Track residuals for convergence monitoring
-function resolve_pressure!(u::Array{Float64,3}, v::Array{Float64,3}, w::Array{Float64,3}, p
-    ::Array{Float64,3}, dx::Float64, dy::Float64, dz::Float64, dt::Float64, 
-    epsilon::Float64=1e-6, max_iters::Int=1000)
-    # We will use a simple Jacobi iteration it is straightforward and has a low memory footprint
+function resolve_pressure!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3}, p::AbstractArray{T,3},
+                           dx::T, dy::T, dz::T, dt::T, epsilon::Real=1e-6, max_iters::Int=1000) where {T<:AbstractFloat}
+    # Jacobi iteration: every cell updated from the previous iterate, so it parallelises fully
 
     N = size(p, 1) # Assuming p is N x N x N
-    p_new = zeros(size(p))
-    
-    # Precompute coefficients for uniform grid dxdydzh
-    h2 = dx * dx  # Assuming uniform grid Modify if nonuniform grid is used
-    
-    # Preallocate threadlocal max residuals sized for max possible thread IDs
-    max_threads = Threads.maxthreadid()
-    thread_max_residuals = zeros(max_threads)
+    ws = workspace(u)
+    backend = get_backend(p)
+    h2 = dx * dx  # Assuming uniform grid
+    divergence_rhs_kernel!(backend)(ws.rhs, u, v, w, dx, dy, dz, dt, h2, N; ndrange=size(p))
+    jacobi! = jacobi_kernel!(backend)
+    neumann! = neumann_copy_kernel!(backend)
 
     for iter in 1:max_iters
-        # Single parallel region compute Jacobi update and local residuals
-        @inbounds Threads.@threads for z in 2:N-1
-            tid = Threads.threadid()
-            local_max = 0.0f0
-            
-            for y in 2:N-1
-                @simd ivdep for x in 2:N-1
-                    # Compute divergence of ustar at cell center xyz
-                    div_ustar = (
-                        (u[x+1,y,z] - u[x,y,z]) / dx +
-                        (v[x,y+1,z] - v[x,y,z]) / dy +
-                        (w[x,y,z+1] - w[x,y,z]) / dz
-                    ) / dt
-                    
-                    p_new[x,y,z] = (
-                        p[x+1,y,z] + p[x-1,y,z] + 
-                        p[x,y+1,z] + p[x,y-1,z] + 
-                        p[x,y,z+1] + p[x,y,z-1] - 
-                        div_ustar * h2
-                    ) / 6.0
-                    
-                    # Track local max residual
-                    residual = abs(p_new[x,y,z] - p[x,y,z])
-                    local_max = max(local_max, residual)
-                end
-            end
-            
-            # Store threadlocal max no lock needed
-            thread_max_residuals[tid] = max(thread_max_residuals[tid], local_max)
-        end
-        
-        # Find global max residual sequential but fast
-        max_residual = maximum(thread_max_residuals)
-        fill!(thread_max_residuals, 0.0)
-        
-        # Copy pnew back to p for next iteration
-        p .= p_new
-        
-        # Enforce Neumann boundary conditions dpdn0 at boundaries
-        p[1,:,:] .= p[2,:,:]
-        p[end,:,:] .= p[end-1,:,:]
-        p[:,1,:] .= p[:,2,:]
-        p[:,end,:] .= p[:,end-1,:]
-        p[:,:,1] .= p[:,:,2]
-        p[:,:,end] .= p[:,:,end-1]
+        jacobi!(ws.p_new, ws.res, p, ws.rhs, N; ndrange=size(p))
+        max_residual = maximum(ws.res)
+
+        # Copy pnew back to p with Neumann boundaries dp/dn = 0: every wall cell takes the value of
+        # the nearest interior cell, which is what copying the faces one axis at a time gives
+        neumann!(p, ws.p_new, N; ndrange=size(p))
 
         # Fix the pressure mean to zero Neumann BC leaves p determined only up to a constant
-        p .-= mean(p)
+        p .-= sum(p) / length(p)
 
         global residuals
         # Check for convergence
@@ -257,7 +268,7 @@ function resolve_pressure!(u::Array{Float64,3}, v::Array{Float64,3}, w::Array{Fl
             residuals = Float32[]
             break
         end
-        
+
         if iter == max_iters
             # Check if residuals are monotonically increasing
             is_monotonic_increase = length(residuals) > 9 && all(residuals[i] <= residuals[i+1] for i in 1:length(residuals)-1)
@@ -272,33 +283,26 @@ function resolve_pressure!(u::Array{Float64,3}, v::Array{Float64,3}, w::Array{Fl
     end
 end
 
+@kernel function correct_kernel!(u, v, w, @Const(p), dt, dx, dy, dz, N::Int)
+    x, y, z = @index(Global, NTuple)
+    # u-faces x in 2:N, v-faces y in 2:N, w-faces z in 2:N; the other two indices interior
+    @inbounds begin
+        if 2 <= x <= N && 2 <= y <= N-1 && 2 <= z <= N-1
+            u[x,y,z] -= dt * (p[x,y,z] - p[x-1,y,z]) / dx
+        end
+        if 2 <= x <= N-1 && 2 <= y <= N && 2 <= z <= N-1
+            v[x,y,z] -= dt * (p[x,y,z] - p[x,y-1,z]) / dy
+        end
+        if 2 <= x <= N-1 && 2 <= y <= N-1 && 2 <= z <= N
+            w[x,y,z] -= dt * (p[x,y,z] - p[x,y,z-1]) / dz
+        end
+    end
+end
+
 function correct_velocity!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::AbstractArray{T,3}, p::AbstractArray{T,3}, dx::T, dy::T, dz::T, dt::T) where {T<:AbstractFloat}
     # Usol  ustar  dt  gradp
     N = size(p, 1) # Assuming p is N x N x N
-    
-    @inbounds for z in 2:N-1
-        for y in 2:N-1
-            @simd ivdep for x in 2:N
-                u[x,y,z] -= dt * (p[x,y,z] - p[x-1,y,z]) / dx
-            end
-        end
-    end
-    
-    @inbounds for z in 2:N-1
-        for y in 2:N
-            @simd ivdep for x in 2:N-1
-                v[x,y,z] -= dt * (p[x,y,z] - p[x,y-1,z]) / dy
-            end
-        end
-    end
-    
-    @inbounds for z in 2:N
-        for y in 2:N-1
-            @simd ivdep for x in 2:N-1
-                w[x,y,z] -= dt * (p[x,y,z] - p[x,y,z-1]) / dz
-            end
-        end
-    end
+    correct_kernel!(get_backend(p))(u, v, w, p, dt, dx, dy, dz, N; ndrange=(N, N, N))
 
     # Enforce boundary conditions after velocity correction
     enforce_boundary!(u, v, w)
@@ -306,4 +310,3 @@ function correct_velocity!(u::AbstractArray{T,3}, v::AbstractArray{T,3}, w::Abst
     damp_boundaries!(u, v, w)
     enforce_boundary!(u, v, w)
 end
-

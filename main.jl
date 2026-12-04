@@ -2,9 +2,26 @@
 Main file for JuliaEuler project
 """
 
-const N = 75 # Grid size number of cells in each dimension
+# Grid size, backend and precision are read from the command line before anything is allocated
+function early_option(name::String, default::String)
+    for (i, arg) in enumerate(ARGS)
+        arg == name && i < length(ARGS) && return ARGS[i+1]
+        startswith(arg, name * "=") && return String(split(arg, "=", limit=2)[2])
+    end
+    return default
+end
+
+const N = parse(Int, early_option("--n", "75")) # Grid size number of cells in each dimension
 const L = 10.0f0 # Length of the domain
-const T = Float64
+const T = early_option("--precision", "Float64") == "Float32" ? Float32 : Float64
+const BACKEND = lowercase(early_option("--backend", "cpu"))
+
+# The GPU path needs CUDA.jl; the solver kernels are the same on both backends
+if BACKEND == "gpu"
+    using CUDA
+    CUDA.functional() || error("--backend gpu was asked for but CUDA is not usable here")
+end
+to_backend(a) = BACKEND == "gpu" ? CuArray(a) : a
 const dx,dy,dz = T(L/N), T(L/N), T(L/N) # Grid spacing
 const dt_init = T(0.001) # Initial time step used as upper bound
 const eta = T(0.01) # Numerical viscosity coefficient
@@ -24,9 +41,10 @@ p .= 0.0
 
 
 include("sim.jl")
-include("visualise2d.jl")
 include("initial_states/central_vortex.jl")
 include("initial_states/abc_flow.jl")
+include("initial_states/taylor_green.jl")
+include("initial_states/vortex_rings.jl")
 
 
 # Default initial condition is central vortex; can be overridden with --init
@@ -37,13 +55,31 @@ function apply_initial_condition!(name::String, u, v, w)
         init_central_vortex!(u, v, w; amp=T(2.0), radius=T(0.5), z_radius=T(1.0))
     elseif name == "abc"
         init_abc_flow!(u, v, w, A=T(0.33), B=T(0.66), C=T(1.0))
+    elseif name == "taylorgreen"
+        init_taylor_green!(u, v, w; amp=T(1.0))
+    elseif name == "rings"
+        # two rings on one axis, flying at each other
+        init_vortex_rings!(u, v, w, [(centre=(L/2, L/2, 0.32L), normal=(0, 0, 1), radius=1.5, core=0.3, circulation=5.0),
+                                     (centre=(L/2, L/2, 0.68L), normal=(0, 0, -1), radius=1.5, core=0.3, circulation=5.0)])
+    elseif name == "leapfrog"
+        # two rings on one axis, travelling the same way: the one behind shrinks, speeds up and
+        # passes through the one in front, then they swap roles
+        init_vortex_rings!(u, v, w, [(centre=(L/2, L/2, 0.12L), normal=(0, 0, 1), radius=1.6, core=0.28, circulation=5.0),
+                                     (centre=(L/2, L/2, 0.24L), normal=(0, 0, 1), radius=1.6, core=0.28, circulation=5.0)])
+    elseif name == "offset"
+        # head on, but with the axes a ring radius apart, so one side of each ring meets the other
+        init_vortex_rings!(u, v, w, [(centre=(0.45L, L/2, 0.3L), normal=(0, 0, 1), radius=1.3, core=0.3, circulation=5.0),
+                                     (centre=(0.55L, L/2, 0.7L), normal=(0, 0, -1), radius=1.3, core=0.3, circulation=5.0)])
+    elseif name == "crossed"
+        # two rings on paths that cross at an angle, so they touch on one side first
+        s = sqrt(0.5)
+        init_vortex_rings!(u, v, w, [(centre=(0.32L, L/2, 0.32L), normal=(s, 0, s), radius=1.3, core=0.3, circulation=5.0),
+                                     (centre=(0.68L, L/2, 0.32L), normal=(-s, 0, s), radius=1.3, core=0.3, circulation=5.0)])
     else
-        error("Unknown initial condition: $(name). Supported: central, abc")
+        error("Unknown initial condition: $(name). Supported: central, abc, taylorgreen, rings, leapfrog, offset, crossed")
     end
+    damp_boundaries!(u, v, w) # Remove high-frequency noise at boundaries that can cause early instability
 end
-
-apply_initial_condition!(init_name, u, v, w)
-damp_boundaries!(u, v, w) # Remove high-frequency noise at boundaries that can cause early instability        
 
 
 function simulate_euler_with_output(fields, infinitesimals, num_steps; 
@@ -92,18 +128,19 @@ function simulate_euler_with_output(fields, infinitesimals, num_steps;
             correct_velocity!(u, v, w, p, dx, dy, dz, dt)
             dt_prev = dt
 
-            if (any(isnan.(u)) || any(isnan.(v)) || any(isnan.(w)) || any(isnan.(p)))
+            if any(isnan, u) || any(isnan, v) || any(isnan, w) || any(isnan, p)
                 @error "NaN detected at step $(step), time $(t). Stopping simulation"
                 break
             end
             
-            # Write every fixed physical time interval convert to specified precision to save space
+            # Write every fixed physical time interval convert to specified precision to save space;
+            # on the GPU the fields are copied back to the host here and only here
             if t + 10 * eps(t) >= next_output_time
                 grp = create_group(file, "step$(step)")
-                grp["u"] = precision.(u)
-                grp["v"] = precision.(v)
-                grp["w"] = precision.(w)
-                grp["p"] = precision.(p)
+                grp["u"] = Array(precision.(u))
+                grp["v"] = Array(precision.(v))
+                grp["w"] = Array(precision.(w))
+                grp["p"] = Array(precision.(p))
                 grp["time"] = t
                 grp["dt"] = dt
                 println("Wrote step $(step)")
@@ -141,8 +178,13 @@ function print_usage(io=stderr)
     println(io, "  --help, -h       Show this message")
     println(io, "  --file <path>    Use an alternate HDF5 file (default: $(outfile))")
     println(io, "  --step <n>       For --vis2d, start animation at the nth saved timestep (default 1)")
-    println(io, "  --init <name>    Choose initial condition: central (default) or abc")
+    println(io, "  --init <name>    Initial condition: central (default), abc, taylorgreen, rings, leapfrog, offset or crossed")
     println(io, "  --field <name>   For --vis2d, choose scalar field: pressure (default) or velocity")
+    println(io, "  --n <cells>      Cells along each side (default 75)")
+    println(io, "  --backend <b>    cpu (default, threads) or gpu (CUDA)")
+    println(io, "  --precision <p>  Float64 (default) or Float32 for the solver")
+    println(io, "  --steps <n>      Number of time steps (default $(sim_steps))")
+    println(io, "  --output-dt <t>  Simulation time between saved snapshots (default $(output_dt))")
 end
 
 function parse_args(args)
@@ -151,6 +193,8 @@ function parse_args(args)
     step = 1
     init_name = "central"
     field_name = "pressure"
+    steps = sim_steps
+    out_dt = output_dt
     i = 1
     while i <= length(args)
         arg = args[i]
@@ -162,6 +206,16 @@ function parse_args(args)
         elseif arg in ("--help", "-h")
             print_usage(stdout)
             exit(0)
+        elseif arg in ("--n", "--backend", "--precision")
+            i += 1 # read before allocation, at the top of this file
+        elseif startswith(arg, "--n=") || startswith(arg, "--backend=") || startswith(arg, "--precision=")
+            # read before allocation, at the top of this file
+        elseif arg == "--steps"
+            i += 1
+            steps = parse(Int, args[i])
+        elseif arg == "--output-dt"
+            i += 1
+            out_dt = parse(Float64, args[i])
         elseif arg == "--file"
             i += 1
             if i > length(args)
@@ -205,30 +259,32 @@ function parse_args(args)
         exit(1)
     end
 
-    return mode, file, step, init_name, field_name
+    return mode, file, step, init_name, field_name, steps, out_dt
 end
 
 # Run simulation or visualization only when this file is executed as the main program; this prevents automatic
 # execution when `main.jl` is included from other scripts (e.g., benchmarking or tests).
 if abspath(PROGRAM_FILE) == abspath(@__FILE__)
-    mode, h5file, step, init_name, field_name = parse_args(ARGS)
+    mode, h5file, step, init_name, field_name, steps, out_dt = parse_args(ARGS)
     field = Symbol(lowercase(field_name))
 
-    # Ensure the requested initial condition is actually used for simulation runs.
-    apply_initial_condition!(lowercase(init_name), u, v, w)
-
     if mode == :sim
-        simulate_euler_with_output(fields, infinitesimals, sim_steps;
-                                   output_dt=output_dt, filename=h5file, precision=Float32, domain=(L=L, N=N))
+        # The initial condition is laid out on the host, then the fields move to the backend
+        apply_initial_condition!(lowercase(init_name), u, v, w)
+        run_fields = (u=to_backend(u), v=to_backend(v), w=to_backend(w), p=to_backend(p))
+        println("$(N)^3 cells, $(T), backend $(BACKEND), $(Threads.nthreads()) CPU threads")
+        simulate_euler_with_output(run_fields, infinitesimals, steps;
+                                   output_dt=out_dt, filename=h5file, precision=Float32, domain=(L=L, N=N))
     elseif mode == :vis2d
-        steps = list_hdf5_steps(h5file)
+        include("visualise2d.jl")
+        steps = Base.invokelatest(list_hdf5_steps, h5file)
         if isempty(steps)
             error("No timesteps found in $(h5file)")
         end
         # Treat --step as a 1-based index into available saved timesteps
         start_index = clamp(step, 1, length(steps))
         println("Animating 2D $(field) from $(h5file) starting at step index $(start_index)/$(length(steps))")
-        animate_hdf5_pressure(h5file; start_index=start_index, field=field)
+        Base.invokelatest(animate_hdf5_pressure, h5file; start_index=start_index, field=field)
     elseif mode == :vis3d
         println("Visualising 3D from $(h5file)")
         include("visualise3d.jl")
