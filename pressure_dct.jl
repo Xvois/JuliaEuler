@@ -1,43 +1,42 @@
 # Exact pressure solve by cosine transforms on the GPU, used by the rk3 scheme (sim_rk3.jl).
 #
-# resolve_pressure! in sim.jl solves  sum(6 neighbours) - 6 p = rhs  on the interior cells
-# 2..N-1 with Jacobi sweeps, the wall cells copying their nearest interior neighbour (zero normal
-# gradient). That operator is diagonalised by the type-II discrete cosine transform along each axis,
-# with eigenvalues  -4 sum_d sin^2(pi k_d / 2M),  M = N - 2. So the same equation can be solved
-# exactly in one pass: transform the right-hand side, divide, transform back. Each 1D DCT is an
-# rfft of the mirrored line, done in slabs with buffers and FFT plans made once.
+# The projection needs  sum(6 neighbours) - 6 p = rhs  in every cell, with zero normal gradient at
+# the walls: the cell past a wall holds the same pressure as the cell inside it. That operator is
+# diagonalised by the type-II discrete cosine transform along each axis, with eigenvalues
+# -4 sum_d sin^2(pi k_d / 2N). So the equation is solved exactly in one pass: transform the
+# right-hand side, divide, transform back. Each 1D transform is an rfft of the mirrored line, done in
+# slabs with buffers and FFT plans made once.
 using CUDA
 using CUDA.CUFFT: plan_rfft, plan_irfft
 using LinearAlgebra: mul!
 
 struct DCTSolver{A,V,C,E,Y,PF,PI}
     M::Int
-    a::A
-    b::A
+    rhs::A                 # right-hand side; also the first work buffer
+    b::A                   # second work buffer
     sv::V                  # 4 sin^2(pi k / 2M), k = 0..M-1
     tw_f::C                # exp(-i pi k / 2M)
     tw_i::C                # exp(+i pi k / 2M)
     slab::Int
-    rhs::A                 # N^3 right-hand side, as sim.jl lays it out
     e::E                   # mirrored slab, real (2M, M, slab)
     y::Y                   # its half spectrum (M+1, M, slab)
     pf::PF
     pinv::PI
 end
 
-function DCTSolver(N)
-    M = N - 2
+function DCTSolver(M)
     slab = cld(M, cld(M, 64))      # about 64 lines deep; the last slab may run past M and is masked
     sv = CuArray(Float32[4 * sin(pi * k / (2M))^2 for k in 0:M-1])
     tw_f = CuArray(ComplexF32.(exp.(-im * pi * (0:M-1) / (2M))))
     tw_i = CuArray(ComplexF32.(exp.(im * pi * (0:M-1) / (2M))))
-    a = CUDA.zeros(Float32, M, M, M)
     e = CUDA.zeros(Float32, 2M, M, slab)
     y = CUDA.zeros(ComplexF32, M + 1, M, slab)
-    pf = plan_rfft(e, 1)
-    pinv = plan_irfft(y, 2M, 1)
-    return DCTSolver(M, a, similar(a), sv, tw_f, tw_i, slab, CUDA.zeros(Float32, N, N, N), e, y, pf, pinv)
+    return DCTSolver(M, CUDA.zeros(Float32, M, M, M), CUDA.zeros(Float32, M, M, M), sv, tw_f, tw_i, slab,
+                     e, y, plan_rfft(e, 1), plan_irfft(y, 2M, 1))
 end
+
+const DCT = Ref{Any}(nothing)
+dct_solver(N) = (DCT[] === nothing || DCT[].M != N) ? (DCT[] = DCTSolver(N)) : DCT[]
 
 @kernel function mirror!(e, @Const(src), q0::Int, M::Int)
     n, j, k = @index(Global, NTuple)
@@ -83,35 +82,22 @@ function idct1!(dst, src, S::DCTSolver)
     return dst
 end
 
-@kernel function fill_interior!(p, @Const(b), N::Int)
-    x, y, z = @index(Global, NTuple)
-    @inbounds p[x, y, z] = b[clamp(x, 2, N - 1) - 1, clamp(y, 2, N - 1) - 1, clamp(z, 2, N - 1) - 1]
-end
-
 @kernel function divide_eig!(b, @Const(sv))
     i, j, k = @index(Global, NTuple)   # the eigenvalue sum is symmetric, so axis order does not matter
     @inbounds b[i, j, k] = (i == 1 && j == 1 && k == 1) ? 0f0 : -b[i, j, k] / (sv[i] + sv[j] + sv[k])
 end
 
-const DCT = Ref{Any}(nothing)
-
-function resolve_pressure_dct!(u, v, w, p, dx, dy, dz, dt)
-    N = size(p, 1)
-    (DCT[] === nothing || DCT[].M != N - 2) && (DCT[] = DCTSolver(N))
-    S = DCT[]
-    be = get_backend(p)
-    divergence_rhs_kernel!(be)(S.rhs, u, v, w, dx, dy, dz, dt, dx * dx, N; ndrange=size(p))
-    a, b = S.a, S.b
-    a .= view(S.rhs, 2:N-1, 2:N-1, 2:N-1)
+# Solve for p from S.rhs (which is overwritten); p has zero mean.
+function solve_neumann!(p, S::DCTSolver)
+    a, b = S.rhs, S.b
     dct1!(b, a, S)                                  # (k1, n2, n3)
     permutedims!(a, b, (2, 1, 3)); dct1!(b, a, S)   # (k2, k1, n3)
     permutedims!(a, b, (3, 2, 1)); dct1!(b, a, S)   # (k3, k1, k2)
-    divide_eig!(be)(b, S.sv; ndrange=size(b))
+    divide_eig!(get_backend(b))(b, S.sv; ndrange=size(b))
     idct1!(a, b, S)                                 # (n3, k1, k2)
     permutedims!(b, a, (2, 3, 1)); idct1!(a, b, S)  # (n1, k2, n3)
     permutedims!(b, a, (2, 1, 3)); idct1!(a, b, S)  # (n2, n1, n3)
-    permutedims!(b, a, (2, 1, 3))                   # (n1, n2, n3)
-    fill_interior!(be)(p, b, N; ndrange=size(p))
+    permutedims!(p, a, (2, 1, 3))                   # (n1, n2, n3)
     p .-= sum(p) / length(p)
-    return nothing
+    return p
 end

@@ -57,7 +57,7 @@ end
 
 @kernel function march_kernel!(img, @Const(M), @Const(C), @Const(S), ex, ey, ez, rx, ry, rz, ux, uy, uz,
                                fx, fy, fz, th, W::Int32, H::Int32, nsamp::Int32, lo, hi, dens,
-                               Lx, Ly, Lz, scale, frameno::UInt32)
+                               Lx, Ly, Lz, scale, frameno::UInt32, haze, cut)
     px, py = @index(Global, NTuple)
     nx, ny, nz = size(M)
     asp = Float32(W) / Float32(H)
@@ -69,9 +69,9 @@ end
     t0 = -1f30; t1 = 1f30
     for (o, d, n) in ((ex, dx, nx), (ey, dy, ny), (ez, dz, nz))
         if abs(d) < 1f-8
-            (o < 0.5f0 || o > n + 0.5f0) && (t0 = 1f30)
+            (o < 0.5f0 + cut || o > n + 0.5f0 - cut) && (t0 = 1f30)
         else
-            a = (0.5f0 - o) / d; b = (n + 0.5f0 - o) / d
+            a = (0.5f0 + cut - o) / d; b = (n + 0.5f0 - cut - o) / d
             t0 = max(t0, min(a, b)); t1 = min(t1, max(a, b))
         end
     end
@@ -90,7 +90,7 @@ end
             m = tri(M, x, y, z)
             # solid above lo..hi, plus a faint haze down to lo/3 so the weaker turbulent
             # vorticity around the cores reads as a translucent cloud
-            op = smooth(lo, hi, m) + 0.06f0 * smooth(0.33f0 * lo, lo, m)
+            op = smooth(lo, hi, m) + haze * smooth(0.33f0 * lo, lo, m)
             if op > 0.001f0
                 a = 1f0 - exp(-dens * op * ds)
                 # normal from the gradient of |omega|
@@ -158,12 +158,14 @@ struct Renderer{A,B,O}
     out::O
     light::Vector{Float32}
     vref::Base.RefValue{Float64}
+    haze::Float32          # opacity of the faint cloud below lo (0.06 by default)
+    cut::Float32           # cells cut away at every face of the box, to see inside
 end
 
-function Renderer(W, H, NS, SHR)
+function Renderer(W, H, NS, SHR; haze=0.06, cut=0.0)
     light = Float32[-0.45, -0.55, 0.70]; light ./= sqrt(sum(abs2, light))
     Renderer(Int32(W), Int32(H), Int32(NS), SHR, CUDA.zeros(Float32, SHR, SHR, SHR),
-             CUDA.zeros(Float32, 3, W, H), CUDA.zeros(UInt8, 3, W, H), light, Ref(0.0))
+             CUDA.zeros(Float32, 3, W, H), CUDA.zeros(UInt8, 3, W, H), light, Ref(0.0), Float32(haze), Float32(cut))
 end
 
 read_rows(csv) = [[parse(Float64, x) for x in split(strip(l), ',')] for l in eachline(csv)
@@ -194,7 +196,7 @@ function render!(R::Renderer, M, C, row, h, outdir)
                        Int32(ceil(2N / stepS)), scale; ndrange=(R.SHR, R.SHR, R.SHR))
     march_kernel!(be)(R.img, M, C, R.S, eye[1], eye[2], eye[3], rt[1], rt[2], rt[3], up[1], up[2], up[3],
                       fw[1], fw[2], fw[3], Float32(tand(fov / 2)), R.W, R.H, R.NS, lo, hi,
-                      dens * Float32(h), L[1], L[2], L[3], scale, UInt32(fr); ndrange=(R.W, R.H))
+                      dens * Float32(h), L[1], L[2], L[3], scale, UInt32(fr), R.haze, R.cut; ndrange=(R.W, R.H))
     develop_kernel!(be)(R.out, R.img, 1.0f0, UInt32(fr); ndrange=(3, R.W, R.H))
     open(joinpath(outdir, @sprintf("f_%04d.rgb", fr)), "w") do io
         write(io, Array(R.out))

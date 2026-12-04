@@ -80,6 +80,12 @@ function apply_initial_condition!(name::String, u, v, w)
         init_vortex_rings!(u, v, w, [(centre=(L/2, L/2, L/2 - 1.0), normal=(0, 0, 1), radius=0.65, core=0.13, circulation=5.0),
                                      (centre=(L/2, L/2, L/2 + 1.0), normal=(0, 0, -1), radius=0.65, core=0.13, circulation=5.0)];
                            points=512, noise=0.015, seed=11)
+    elseif name == "leapfrog_thin"
+        # thinner, rougher rings for --scheme rk3 at 256 or more: they pass through each other
+        # about twice before the walls, then break up
+        init_vortex_rings!(u, v, w, [(centre=(L/2, L/2, 1.6), normal=(0, 0, 1), radius=0.8, core=0.12, circulation=5.0),
+                                     (centre=(L/2, L/2, 2.24), normal=(0, 0, 1), radius=0.8, core=0.12, circulation=5.0)];
+                           points=512, noise=0.005, seed=5)
     elseif name == "offset"
         # head on, but with the axes a ring radius apart, so one side of each ring meets the other
         init_vortex_rings!(u, v, w, [(centre=(0.45L, L/2, 0.3L), normal=(0, 0, 1), radius=1.3, core=0.3, circulation=5.0),
@@ -90,9 +96,10 @@ function apply_initial_condition!(name::String, u, v, w)
         init_vortex_rings!(u, v, w, [(centre=(0.32L, L/2, 0.32L), normal=(s, 0, s), radius=1.3, core=0.3, circulation=5.0),
                                      (centre=(0.68L, L/2, 0.32L), normal=(-s, 0, s), radius=1.3, core=0.3, circulation=5.0)])
     else
-        error("Unknown initial condition: $(name). Supported: central, abc, taylorgreen, rings, collide, leapfrog, offset, crossed")
+        error("Unknown initial condition: $(name). Supported: central, abc, taylorgreen, rings, collide, leapfrog, leapfrog_thin, offset, crossed")
     end
-    damp_boundaries!(u, v, w) # Remove high-frequency noise at boundaries that can cause early instability
+    # Remove high-frequency noise at the boundaries that can set off the euler scheme; rk3 needs no sponge
+    SCHEME == "euler" && damp_boundaries!(u, v, w)
 end
 
 
@@ -196,7 +203,7 @@ function print_usage(io=stderr)
     println(io, "  --help, -h       Show this message")
     println(io, "  --file <path>    Use an alternate HDF5 file (default: $(outfile))")
     println(io, "  --step <n>       For --vis2d, start animation at the nth saved timestep (default 1)")
-    println(io, "  --init <name>    Initial condition: central (default), abc, taylorgreen, rings, collide, leapfrog, offset or crossed")
+    println(io, "  --init <name>    Initial condition: central (default), abc, taylorgreen, rings, collide, leapfrog, leapfrog_thin, offset or crossed")
     println(io, "  --field <name>   For --vis2d, choose scalar field: pressure (default) or velocity")
     println(io, "  --n <cells>      Cells along each side (default 75)")
     println(io, "  --backend <b>    cpu (default, threads) or gpu (CUDA)")
