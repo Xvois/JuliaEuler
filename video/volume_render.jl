@@ -40,8 +40,17 @@ end
     return Float32(a) / 4.2949673f9
 end
 
+# The drawn quantity at a point. kind 0: M itself (|omega|). kind 1: M is a dye c running from -1 to
+# +1, and the drawn quantity is the interface 1 - c^2. The square is taken after interpolating, so
+# the interface keeps its width wherever it sits between cells; squaring first and interpolating the
+# thin peak makes its width change with the position inside a cell, which shows as contour stripes.
+@inline function drawn(M, x, y, z, kind)
+    v = tri(M, x, y, z)
+    return kind == 1 ? 1f0 - min(v * v, 1f0) : v
+end
+
 # Transmittance toward the key light from every cell of a coarse grid.
-@kernel function shadow_kernel!(S, @Const(M), Lx, Ly, Lz, lo, hi, dens, step, nsteps::Int32, scale)
+@kernel function shadow_kernel!(S, @Const(M), Lx, Ly, Lz, lo, hi, dens, step, nsteps::Int32, scale, kind::Int32)
     i, j, k = @index(Global, NTuple)
     # coarse cell centre, in fine voxel coordinates
     x = (i - 0.5f0) * scale + 0.5f0; y = (j - 0.5f0) * scale + 0.5f0; z = (k - 0.5f0) * scale + 0.5f0
@@ -50,14 +59,14 @@ end
     for s in 1:nsteps
         x += Lx * step; y += Ly * step; z += Lz * step
         (x < 1 || y < 1 || z < 1 || x > nx || y > ny || z > nz) && break
-        tau += dens * smooth(lo, hi, tri(M, x, y, z)) * step
+        tau += dens * smooth(lo, hi, drawn(M, x, y, z, kind)) * step
     end
     @inbounds S[i, j, k] = exp(-tau)
 end
 
 @kernel function march_kernel!(img, @Const(M), @Const(C), @Const(S), ex, ey, ez, rx, ry, rz, ux, uy, uz,
                                fx, fy, fz, th, W::Int32, H::Int32, nsamp::Int32, lo, hi, dens,
-                               Lx, Ly, Lz, scale, frameno::UInt32, haze, cut)
+                               Lx, Ly, Lz, scale, frameno::UInt32, haze, cut, gs, kind::Int32)
     px, py = @index(Global, NTuple)
     nx, ny, nz = size(M)
     asp = Float32(W) / Float32(H)
@@ -80,26 +89,37 @@ end
         t0 = max(t0, 0f0)
         diag = sqrt(Float32(nx * nx + ny * ny + nz * nz))
         ds = diag / nsamp
-        jit = hash01(UInt32(px) * UInt32(1973) + UInt32(py) * UInt32(9277) + frameno * UInt32(26699))
+        # the start offset depends on the pixel only: a new offset every frame makes thin structures
+        # flicker when a step is comparable to their thickness
+        jit = hash01(UInt32(px) * UInt32(1973) + UInt32(py) * UInt32(9277))
         t = t0 + jit * ds
         # half-vector for the key light, from this ray
         hx = Lx - dx; hy = Ly - dy; hz = Lz - dz; hl = sqrt(hx * hx + hy * hy + hz * hz)
         hx /= hl; hy /= hl; hz /= hl
         while t < t1 && T > 0.004f0
             x = ex + dx * t; y = ey + dy * t; z = ez + dz * t
-            m = tri(M, x, y, z)
+            cc = tri(M, x, y, z)
+            m = kind == 1 ? 1f0 - min(cc * cc, 1f0) : cc
             # solid above lo..hi, plus a faint haze down to lo/3 so the weaker turbulent
             # vorticity around the cores reads as a translucent cloud
             op = smooth(lo, hi, m) + haze * smooth(0.33f0 * lo, lo, m)
             if op > 0.001f0
                 a = 1f0 - exp(-dens * op * ds)
                 # normal from the gradient of |omega|
-                gx = tri(M, x + 1f0, y, z) - tri(M, x - 1f0, y, z)
-                gy = tri(M, x, y + 1f0, z) - tri(M, x, y - 1f0, z)
-                gz = tri(M, x, y, z + 1f0) - tri(M, x, y, z - 1f0)
+                gx = tri(M, x + gs, y, z) - tri(M, x - gs, y, z)
+                gy = tri(M, x, y + gs, z) - tri(M, x, y - gs, z)
+                gz = tri(M, x, y, z + gs) - tri(M, x, y, z - gs)
                 gl = sqrt(gx * gx + gy * gy + gz * gz) + 1f-6
                 nxn = -gx / gl; nyn = -gy / gl; nzn = -gz / gl
-                q = clamp(tri(C, x, y, z) / max(m, 1f-6), -1f0, 1f0)
+                if kind == 1
+                    # the gradient of c is normal to the interface; a sheet is lit from the side seen
+                    if nxn * dx + nyn * dy + nzn * dz > 0
+                        nxn = -nxn; nyn = -nyn; nzn = -nzn
+                    end
+                    q = clamp(3f0 * cc, -1f0, 1f0)
+                else
+                    q = clamp(tri(C, x, y, z) / max(m, 1f-6), -1f0, 1f0)
+                end
                 qa = abs(q)^0.8f0
                 if q >= 0
                     cr = PALE[1] + (WARM[1] - PALE[1]) * qa; cg = PALE[2] + (WARM[2] - PALE[2]) * qa; cb = PALE[3] + (WARM[3] - PALE[3]) * qa
@@ -143,7 +163,7 @@ end
     x = img[c, px, py] * exposure
     y = clamp((x * (2.51f0 * x + 0.03f0)) / (x * (2.43f0 * x + 0.59f0) + 0.14f0), 0f0, 1f0)
     s = y <= 0.0031308f0 ? 12.92f0 * y : 1.055f0 * y^(1f0 / 2.4f0) - 0.055f0
-    d = hash01(UInt32(px) * UInt32(7919) + UInt32(py) * UInt32(104729) + UInt32(c) * UInt32(31) + frameno * UInt32(15485863)) - 0.5f0
+    d = hash01(UInt32(px) * UInt32(7919) + UInt32(py) * UInt32(104729) + UInt32(c) * UInt32(31)) - 0.5f0
     @inbounds out[c, px, py] = unsafe_trunc(UInt8, clamp(s * 255f0 + d + 0.5f0, 0f0, 255f0))
 end
 
@@ -160,12 +180,14 @@ struct Renderer{A,B,O}
     vref::Base.RefValue{Float64}
     haze::Float32          # opacity of the faint cloud below lo (0.06 by default)
     cut::Float32           # cells cut away at every face of the box, to see inside
+    gs::Float32            # half-width of the difference that gives the shading normal, in cells
+    kind::Int32            # 0: draw |omega|; 1: draw the interface 1 - c^2 of a dye c (see drawn)
 end
 
-function Renderer(W, H, NS, SHR; haze=0.06, cut=0.0)
+function Renderer(W, H, NS, SHR; haze=0.06, cut=0.0, gs=1.0, kind=0)
     light = Float32[-0.45, -0.55, 0.70]; light ./= sqrt(sum(abs2, light))
     Renderer(Int32(W), Int32(H), Int32(NS), SHR, CUDA.zeros(Float32, SHR, SHR, SHR),
-             CUDA.zeros(Float32, 3, W, H), CUDA.zeros(UInt8, 3, W, H), light, Ref(0.0), Float32(haze), Float32(cut))
+             CUDA.zeros(Float32, 3, W, H), CUDA.zeros(UInt8, 3, W, H), light, Ref(0.0), Float32(haze), Float32(cut), Float32(gs), Int32(kind))
 end
 
 read_rows(csv) = [[parse(Float64, x) for x in split(strip(l), ',')] for l in eachline(csv)
@@ -180,10 +202,12 @@ function update_vref!(R::Renderer, M)
 end
 
 # One frame of |omega| (M) coloured by the azimuthal vorticity (C), both (N, N, N) on cells of size h.
-function render!(R::Renderer, M, C, row, h, outdir)
+# M is drawn (see drawn and R.kind), C sets the colour; vsrc is the field that sets the reference
+# level (M itself for |omega|; the interface 1 - c^2 when M is a dye).
+function render!(R::Renderer, M, C, row, h, outdir; vsrc=M)
     fr = Int(row[1])
     az, el, dist, tx, ty, tz, fov, lof, hif, dens = Float32.(row[3:12])
-    vr = Float32(update_vref!(R, M)); lo = lof * vr; hi = hif * vr
+    vr = Float32(update_vref!(R, vsrc)); lo = lof * vr; hi = hif * vr
     N = size(M, 1)
     toV(x) = Float32(x / h + 0.5)
     tgt = Float32[toV(tx), toV(ty), toV(tz)]
@@ -193,10 +217,10 @@ function render!(R::Renderer, M, C, row, h, outdir)
     up = Float32[rt[2] * fw[3] - rt[3] * fw[2], rt[3] * fw[1] - rt[1] * fw[3], rt[1] * fw[2] - rt[2] * fw[1]]
     L = R.light; scale = Float32(N / R.SHR); stepS = 1.5f0; be = CUDABackend()
     shadow_kernel!(be)(R.S, M, L[1], L[2], L[3], lo, hi, dens * Float32(h) * 0.8f0, stepS,
-                       Int32(ceil(2N / stepS)), scale; ndrange=(R.SHR, R.SHR, R.SHR))
+                       Int32(ceil(2N / stepS)), scale, R.kind; ndrange=(R.SHR, R.SHR, R.SHR))
     march_kernel!(be)(R.img, M, C, R.S, eye[1], eye[2], eye[3], rt[1], rt[2], rt[3], up[1], up[2], up[3],
                       fw[1], fw[2], fw[3], Float32(tand(fov / 2)), R.W, R.H, R.NS, lo, hi,
-                      dens * Float32(h), L[1], L[2], L[3], scale, UInt32(fr), R.haze, R.cut; ndrange=(R.W, R.H))
+                      dens * Float32(h), L[1], L[2], L[3], scale, UInt32(fr), R.haze, R.cut, R.gs, R.kind; ndrange=(R.W, R.H))
     develop_kernel!(be)(R.out, R.img, 1.0f0, UInt32(fr); ndrange=(3, R.W, R.H))
     open(joinpath(outdir, @sprintf("f_%04d.rgb", fr)), "w") do io
         write(io, Array(R.out))

@@ -19,6 +19,7 @@
 #          DYE=x or DYE=z picks the plane's normal, DYE=z:2.2 also its position (default L/2);
 #          DYE=rt puts the +1 fluid over the -1 fluid with a rippled interface at z = L/2
 # GRAVITY=g makes the dye a density (Boussinesq): +1 heavy, -1 light, vertical force -g c.
+# BLUR=s draws the interface (COLOUR=interface) from the dye blurred by s cells (default 0).
 # HAZE sets the opacity of the faint cloud below the threshold (default 0.06); CUT, in box units,
 # cuts that much off every face of the box so the inside can be seen.
 # SLICES=path appends |omega| and the colour field in the plane y = L/2 for every frame.
@@ -56,6 +57,30 @@ using Random
     @inbounds wth[i, j, k] = th
 end
 
+# One pass of a Gaussian blur along one axis, mirrored at the walls (weights w, radius length(w)-1)
+@kernel function blur1!(dst, @Const(src), @Const(wt), axis::Int)
+    i, j, k = @index(Global, NTuple)
+    n = size(src, 1); r = length(wt) - 1
+    acc = wt[1] * src[i, j, k]
+    for q in 1:r
+        a = axis == 1 ? (clamp(i - q, 1, n), j, k) : axis == 2 ? (i, clamp(j - q, 1, n), k) : (i, j, clamp(k - q, 1, n))
+        b = axis == 1 ? (clamp(i + q, 1, n), j, k) : axis == 2 ? (i, clamp(j + q, 1, n), k) : (i, j, clamp(k + q, 1, n))
+        @inbounds acc += wt[q + 1] * (src[a...] + src[b...])
+    end
+    @inbounds dst[i, j, k] = acc
+end
+
+# Gaussian blur of src (sigma in cells) into a, using b as scratch
+function blur3!(a, b, src, sigma)
+    r = ceil(Int, 3sigma)
+    w = [exp(-q^2 / (2sigma^2)) for q in 0:r]; w ./= (w[1] + 2sum(w[2:end]))
+    wt = to_backend(eltype(a).(w)); be = get_backend(a)
+    blur1!(be)(a, src, wt, 1; ndrange=size(a))
+    blur1!(be)(b, a, wt, 2; ndrange=size(a))
+    blur1!(be)(a, b, wt, 3; ndrange=size(a))
+    return a
+end
+
 @kernel function div_kernel!(d, @Const(u), @Const(v), @Const(w), h, n::Int)
     i, j, k = @index(Global, NTuple)
     @inbounds d[i, j, k] = (2 <= i <= n - 1 && 2 <= j <= n - 1 && 2 <= k <= n - 1) ?
@@ -88,6 +113,9 @@ function run()
     RK[] = (R=(similar(U), similar(V), similar(W)), Z=(similar(U), similar(V), similar(W)))
     mag = reshape(view(vec(RK[].R[1]), 1:N^3), N, N, N)
     wth = reshape(view(vec(RK[].R[2]), 1:N^3), N, N, N)
+    smooth_dye = reshape(view(vec(RK[].R[3]), 1:N^3), N, N, N)
+    # optional softening of the dye before its interface is drawn, in cells
+    blur = parse(Float64, get(ENV, "BLUR", "0"))
     h = T(L / N)
     mode = Dict("theta" => 1, "z" => 2, "dye" => 3, "interface" => 4)[get(ENV, "COLOUR", "theta")]
     dye = nothing
@@ -116,14 +144,16 @@ function run()
     rows = read_rows(ENV["FRAMES"])
     fdir = get(ENV, "FRAMEDIR", "frames"); mkpath(fdir)
     rend = Renderer(parse.(Int, split(get(ENV, "RES", "960,540,96,64"), ','))...;
-                    haze=parse(Float64, get(ENV, "HAZE", "0.06")), cut=parse(Float64, get(ENV, "CUT", "0")) * N / L)
+                    haze=parse(Float64, get(ENV, "HAZE", "0.06")), cut=parse(Float64, get(ENV, "CUT", "0")) * N / L,
+                    kind=mode == 4 ? 1 : 0)
     series = open(get(ENV, "SERIES", joinpath(fdir, "series.csv")), "w")
     println(series, "t,energy,enstrophy,divmax,wmax,wall,cz")
     println("$(N)^3, $(init), eta $(eta), colour $(mode), $(length(rows)) frames to t = $(rows[end][2])")
     t = 0.0; dt_prev = dt_init; step = 0; ir = 1; t0 = time()
     while ir <= length(rows)
         if t + 1e-9 >= rows[ir][2]
-            d = measure!(mag, wth, U, V, W, h, be, dye === nothing ? P : dye, mode)
+            dsrc = dye === nothing ? P : (mode == 4 && blur > 0 ? blur3!(smooth_dye, mag, dye, blur) : dye)
+            d = measure!(mag, wth, U, V, W, h, be, dsrc, mode)
             @printf(series, "%.6f,%.6f,%.6f,%.4g,%.4f,%.4f,%.4f\n", t, d.E, d.Z, d.divmax, d.wmax, d.wall, d.cz)
             row = copy(rows[ir])
             if track
@@ -131,7 +161,16 @@ function run()
                 cz_s = isnan(cz_s) ? d.cz : cz_s + a * (d.cz - cz_s)
                 row[8] += cz_s - L / 2
             end
-            render!(rend, mag, wth, row, h, fdir)
+            if mode == 4    # draw the interface from the dye itself (blurred if BLUR > 0); mag sets the level
+                render!(rend, dsrc, wth, row, h, fdir; vsrc=mag)
+            else
+                render!(rend, mag, wth, row, h, fdir)
+            end
+            if get(ENV, "DUMP_FRAME", "") == string(ir - 1)   # the rendered fields of one frame, for tests
+                open(joinpath(fdir, "dump.f32"), "w") do io
+                    write(io, Array(mag)); write(io, Array(wth))
+                end
+            end
             if haskey(ENV, "SLICES")       # |omega| and the colour field in the plane y = L/2, Float32 (N, N) each
                 open(ENV["SLICES"], ir == 1 ? "w" : "a") do io
                     write(io, Array(view(mag, :, N ÷ 2, :))); write(io, Array(view(wth, :, N ÷ 2, :)))
